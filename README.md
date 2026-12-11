@@ -10,6 +10,10 @@
 
 ![Kimi K3 Lab: mechanisms, training, systems](docs/assets/foundation-lab.svg)
 
+[![CI](https://github.com/WonderfulClaire/kimi-k3-deep-dive/actions/workflows/k3lab-ci.yml/badge.svg)](https://github.com/WonderfulClaire/kimi-k3-deep-dive/actions/workflows/k3lab-ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?logo=python&logoColor=white)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-00b7c7.svg)](LICENSE)
+
 一份面向基模研发学习的中文解读与实验仓库。沿着 **token → 记忆状态 → 跨层聚合 → 专家路由 → 训练目标 → 系统成本** 拆解 Kimi K3，把公式落到小规模参考实现，再用独立形式、干预实验和保存结果核对。
 
 ## 先看什么
@@ -83,4 +87,3 @@ k3lab-export-sft runs/your-model.jsonl --out data/verified_sft.jsonl
 - [代码目录](src/k3lab/) · [行为检查](tests/) · [贡献说明](CONTRIBUTING.md) · [MIT License](LICENSE)
 
 This is an independent technical study and executable learning lab, combining source-grounded Chinese notes, NumPy mechanism references, and agentic post-training infrastructure.
-

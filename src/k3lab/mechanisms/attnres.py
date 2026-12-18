@@ -143,3 +143,45 @@ def attnres_storage_counts(
         "full_bytes": full_sources * per_source * dtype_bytes,
         "block_bytes": block_source_count * per_source * dtype_bytes,
     }
+
+
+def depth_attention_backward(
+    sources: np.ndarray,
+    pseudo_query: np.ndarray,
+    grad_output: np.ndarray,
+    *,
+    eps: float = 1e-8,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact reverse-mode VJP for depth_attention w.r.t. (sources, pseudo_query).
+
+    Decomposes gradient into the direct value-mixing path (unnormalized, scaled
+    solely by softmax weights) and the RMSNorm-key routing path (rescaled by
+    1 / rms(source)).
+    """
+    values = np.asarray(sources, dtype=np.float64)
+    query = np.asarray(pseudo_query, dtype=np.float64)
+    d_out = np.asarray(grad_output, dtype=np.float64)
+    if d_out.shape != values.shape[1:] or not np.all(np.isfinite(d_out)):
+        raise ValueError("grad_output must be finite and match sources.shape[1:]")
+
+    _, weights = depth_attention(values, query, eps=eps)
+    rms = np.sqrt(np.mean(np.square(values), axis=-1, keepdims=True) + eps)
+    keys = values / rms
+
+    # Direct value path: out = sum_s w_s * values_s
+    d_values_direct = weights[..., None] * d_out[None, ...]
+    d_weights = np.sum(values * d_out[None, ...], axis=-1)
+
+    # Softmax over axis 0: d_logits = w * (d_w - sum_j w_j * d_w_j)
+    d_logits = weights * (d_weights - np.sum(weights * d_weights, axis=0, keepdims=True))
+
+    # logits = einsum("s...d,d->s...", keys, query)
+    d_query = np.sum(d_logits[..., None] * keys, axis=tuple(range(keys.ndim - 1)))
+    d_keys = d_logits[..., None] * query
+
+    # RMSNorm VJP over last axis: k = v / rms(v)
+    d_dim = values.shape[-1]
+    dot_kv = np.sum(d_keys * keys, axis=-1, keepdims=True)
+    d_values_key = (d_keys - keys * (dot_kv / d_dim)) / rms
+
+    return d_values_direct + d_values_key, d_query

@@ -181,3 +181,108 @@ def k3_retention(
     scaled = np.where(z == 0, 0.0, scaled)
     sigmoid = np.exp(-np.logaddexp(0.0, -scaled))
     return np.asarray(np.exp(g_min * sigmoid), dtype=np.float64)
+
+
+def _unit_rows_vjp(x: FloatArray, grad_y: FloatArray) -> FloatArray:
+    """Exact vector-Jacobian product for row-wise L2 normalization y = x / ||x||_2."""
+    norms = np.linalg.norm(x, axis=-1, keepdims=True)
+    y = _unit_rows(x)
+    dot = np.sum(y * grad_y, axis=-1, keepdims=True)
+    return np.divide(grad_y - y * dot, norms, out=np.zeros_like(x), where=norms != 0)
+
+
+def kda_recurrent_backward(
+    q: ArrayLike,
+    k: ArrayLike,
+    v: ArrayLike,
+    alpha: ArrayLike,
+    beta: ArrayLike,
+    grad_output: ArrayLike,
+    grad_final_state: ArrayLike | None = None,
+    *,
+    initial_state: ArrayLike | None = None,
+    normalize_qk: bool = True,
+    scale: float = 1.0,
+) -> dict[str, FloatArray]:
+    """Exact reverse-mode VJP (BPTT) for KDA in float64.
+
+    Propagates upstream gradients from `grad_output` [T, V] and optional
+    `grad_final_state` [K, V] back to raw inputs (q, k, v, alpha, beta,
+    initial_state), including through optional row-wise L2 normalization of q/k.
+    """
+    q_raw, k_raw = np.asarray(q, dtype=np.float64), np.asarray(k, dtype=np.float64)
+    q_eff, k_eff, v_arr, alpha_arr, beta_arr, init_state = _prepare(
+        q, k, v, alpha, beta, initial_state, normalize_qk, scale
+    )
+    t_len, k_dim = q_eff.shape
+    v_dim = v_arr.shape[1]
+
+    d_out = np.asarray(grad_output, dtype=np.float64)
+    if d_out.shape != (t_len, v_dim) or not np.all(np.isfinite(d_out)):
+        raise ValueError("grad_output must be finite with shape [T, V]")
+    if grad_final_state is None:
+        d_state = np.zeros((k_dim, v_dim), dtype=np.float64)
+    else:
+        d_state = np.array(grad_final_state, dtype=np.float64, copy=True)
+        if d_state.shape != (k_dim, v_dim) or not np.all(np.isfinite(d_state)):
+            raise ValueError("grad_final_state must be finite with shape [K, V]")
+
+    # Forward cache of states S_0..S_T, decayed states, and errors (v_t - k_t^T D_t)
+    states = np.empty((t_len + 1, k_dim, v_dim), dtype=np.float64)
+    decayed_list = np.empty((t_len, k_dim, v_dim), dtype=np.float64)
+    errors = np.empty((t_len, v_dim), dtype=np.float64)
+    states[0] = init_state
+    for t in range(t_len):
+        decayed = alpha_arr[t, :, None] * states[t]
+        pred = k_eff[t] @ decayed
+        err = v_arr[t] - pred
+        decayed_list[t] = decayed
+        errors[t] = err
+        states[t + 1] = decayed + np.outer(k_eff[t], beta_arr[t] * err)
+
+    d_q_eff = np.zeros_like(q_eff)
+    d_k_eff = np.zeros_like(k_eff)
+    d_v = np.zeros_like(v_arr)
+    d_alpha = np.zeros_like(alpha_arr)
+    d_beta = np.zeros_like(beta_arr)
+
+    for t in range(t_len - 1, -1, -1):
+        # output[t] = q_eff[t] @ states[t + 1]
+        d_q_eff[t] = states[t + 1] @ d_out[t]
+        d_s_next = d_state + np.outer(q_eff[t], d_out[t])
+
+        # states[t + 1] = decayed + outer(k_eff[t], beta[t] * err)
+        # Let u_t = beta[t] * err
+        u_t = beta_arr[t] * errors[t]
+        d_decayed = d_s_next.copy()
+        d_k_write = d_s_next @ u_t
+        d_u = k_eff[t] @ d_s_next
+
+        d_beta[t] = float(np.dot(d_u, errors[t]))
+        d_err = beta_arr[t] * d_u
+        d_v[t] = d_err
+        d_pred = -d_err
+
+        # pred = k_eff[t] @ decayed
+        d_k_pred = decayed_list[t] @ d_pred
+        d_decayed += np.outer(k_eff[t], d_pred)
+        d_k_eff[t] = d_k_write + d_k_pred
+
+        # decayed = alpha[t, :, None] * states[t]
+        d_alpha[t] = np.sum(d_decayed * states[t], axis=-1)
+        d_state = alpha_arr[t, :, None] * d_decayed
+
+    d_q = d_q_eff * scale
+    d_k = d_k_eff
+    if normalize_qk:
+        d_q = _unit_rows_vjp(q_raw, d_q)
+        d_k = _unit_rows_vjp(k_raw, d_k)
+
+    return {
+        "q": d_q,
+        "k": d_k,
+        "v": d_v,
+        "alpha": d_alpha,
+        "beta": d_beta,
+        "initial_state": d_state,
+    }

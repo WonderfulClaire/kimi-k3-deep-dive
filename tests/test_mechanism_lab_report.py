@@ -54,13 +54,13 @@ def test_cli_produces_valid_finite_versioned_json_and_repeats_exactly(generated)
     data = first[0]
     assert first[2] == second[2]
     assert data == second[0]
-    assert data["schema_version"] == "1.0.0"
+    assert data["schema_version"] == "1.1.0"
     assert data["seed"]["values"] == [0, 1, 2]
     assert data["config"]["dtype"] == "float64"
     assert data["config"]["device"] == "CPU"
     assert data["config"]["timing_measured"] is False
     assert data["definitions"]
-    assert set(data["results"]) == {"kda", "attnres", "moe", "cost_ledger"}
+    assert set(data["results"]) == {"kda", "attnres", "moe", "cost_ledger", "gradient_parity", "muon", "mopd"}
     assert_finite_json(data)
 
 
@@ -142,3 +142,25 @@ def test_report_labels_measured_numerics_formulas_and_scope_clearly(generated):
         assert text in report
     assert "TODO" not in report and "待填" not in report
     assert report.count("```") % 2 == 0
+
+
+def test_gradient_parity_muon_and_mopd_results(generated):
+    results = generated[0][0]["results"]
+    gp = results["gradient_parity"]
+    for err in gp["kda_chunkwise_vs_analytic_bptt_max_abs_error"].values():
+        assert err < 1e-7
+    for err in gp["attnres_analytic_vs_fd_max_abs_error"].values():
+        assert err < 1e-7
+
+    muon = results["muon"]
+    assert muon["newton_schulz_5step"]["cosine_similarity_vs_svd_polar"] > 0.96
+    assert muon["cross_head_imbalance"]["full_muon_max_over_min_ratio"] > 10.0
+    assert muon["cross_head_imbalance"]["per_head_muon_max_over_min_ratio"] < 1.05
+    qbench = muon["imbalanced_quadratic_benchmark"]
+    assert qbench["per_head_muon"]["worst_head_mse"] < qbench["full_muon"]["worst_head_mse"] * 0.5
+
+    mopd = results["mopd"]
+    assert mopd["forward_vs_reverse_kl_bimodal"]["forward_kl_student"]["invalid_bridge_mass"] > 0.15
+    assert mopd["forward_vs_reverse_kl_bimodal"]["reverse_kl_student"]["invalid_bridge_mass"] < 0.01
+    sweep = mopd["policy_staleness_sweep"]
+    assert sweep[-1]["ess_fraction"] < sweep[0]["ess_fraction"] * 0.5

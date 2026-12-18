@@ -20,8 +20,8 @@ import shlex
 
 import numpy as np
 
-from k3lab.mechanisms.attnres import block_attnres, depth_attention, full_attnres
-from k3lab.mechanisms.kda import kda_chunkwise, kda_recurrent
+from k3lab.mechanisms.attnres import block_attnres, depth_attention, depth_attention_backward, full_attnres
+from k3lab.mechanisms.kda import kda_chunkwise, kda_recurrent, kda_recurrent_backward
 from k3lab.mechanisms.moe import (
     heuristic_balance_bias,
     latent_moe_cost,
@@ -31,9 +31,20 @@ from k3lab.mechanisms.moe import (
     quantile_balance_bias,
     topk_route,
 )
+from k3lab.mechanisms.mopd import (
+    compare_forward_vs_reverse_kl_unimodal,
+    diagnose_policy_staleness,
+    mopd_multi_domain_distillation,
+)
+from k3lab.mechanisms.muon import (
+    diagnose_cross_head_imbalance,
+    newton_schulz_orthogonalize,
+    optimize_imbalanced_heads_benchmark,
+    svd_polar_factor,
+)
 
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 SEEDS = (0, 1, 2)
 CHUNK_SIZES = (1, 4, 8, 64)
 
@@ -237,6 +248,118 @@ def cost_experiments() -> dict:
     }
 
 
+def _central_diff_grad(fn, x: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    grad = np.zeros_like(x, dtype=np.float64)
+    it = np.nditer(x, flags=["multi_index"])
+    while not it.finished:
+        idx = it.multi_index
+        xp = x.copy()
+        xm = x.copy()
+        xp[idx] += eps
+        xm[idx] -= eps
+        grad[idx] = (fn(xp) - fn(xm)) / (2.0 * eps)
+        it.iternext()
+    return grad
+
+
+def gradient_parity_experiments() -> dict:
+    rng = np.random.default_rng(7)
+    q = rng.normal(size=(9, 3))
+    k = rng.normal(size=(9, 3))
+    v = rng.normal(size=(9, 2))
+    alpha = rng.uniform(0.6, 0.98, size=(9, 3))
+    beta = rng.uniform(0.05, 0.95, size=9)
+    init = rng.normal(size=(3, 2))
+    g_out = rng.normal(size=(9, 2))
+    g_state = rng.normal(size=(3, 2))
+
+    analytic = kda_recurrent_backward(q, k, v, alpha, beta, g_out, g_state, initial_state=init)
+
+    def loss_chunk(qq, kk, vv, aa, bb, s0):
+        out, st = kda_chunkwise(qq, kk, vv, aa, bb, chunk_size=4, initial_state=s0)
+        return float(np.sum(out * g_out) + np.sum(st * g_state))
+
+    kda_errors = {}
+    for name, arr, fn in (
+        ("q", q, lambda x: loss_chunk(x, k, v, alpha, beta, init)),
+        ("k", k, lambda x: loss_chunk(q, x, v, alpha, beta, init)),
+        ("v", v, lambda x: loss_chunk(q, k, x, alpha, beta, init)),
+        ("alpha", alpha, lambda x: loss_chunk(q, k, v, x, beta, init)),
+        ("beta", beta, lambda x: loss_chunk(q, k, v, alpha, x, init)),
+        ("initial_state", init, lambda x: loss_chunk(q, k, v, alpha, beta, x)),
+    ):
+        fd = _central_diff_grad(fn, arr)
+        kda_errors[name] = max_error(analytic[name], fd)
+
+    sources = rng.normal(size=(5, 2, 4))
+    query = rng.normal(size=(4,))
+    g_att = rng.normal(size=(2, 4))
+    d_src, d_q = depth_attention_backward(sources, query, g_att)
+    fd_src = _central_diff_grad(lambda s: float(np.sum(depth_attention(s, query)[0] * g_att)), sources)
+    fd_q = _central_diff_grad(lambda qv: float(np.sum(depth_attention(sources, qv)[0] * g_att)), query)
+
+    return {
+        "scope": "analytic_vjp_vs_central_finite_difference_float64",
+        "kda_chunkwise_vs_analytic_bptt_max_abs_error": kda_errors,
+        "attnres_analytic_vs_fd_max_abs_error": {
+            "sources": max_error(d_src, fd_src),
+            "pseudo_query": max_error(d_q, fd_q),
+        },
+    }
+
+
+def muon_experiments() -> dict:
+    rng = np.random.default_rng(0)
+    mat = rng.normal(size=(8, 16))
+    ns = newton_schulz_orthogonalize(mat, steps=5)
+    exact = svd_polar_factor(mat)
+    sv = np.linalg.svd(ns, compute_uv=False)
+    cos = float(np.sum(ns * exact) / (np.linalg.norm(ns) * np.linalg.norm(exact)))
+    imbalance = diagnose_cross_head_imbalance(seed=0)
+    bench = optimize_imbalanced_heads_benchmark(seed=0)
+    return {
+        "scope": "synthetic_matrix_orthogonalization_and_multihead_quadratic_not_llm_pretraining",
+        "newton_schulz_5step": {
+            "shape": [8, 16],
+            "min_singular_value": float(np.min(sv)),
+            "max_singular_value": float(np.max(sv)),
+            "cosine_similarity_vs_svd_polar": cos,
+        },
+        "cross_head_imbalance": {
+            "head_scales": [100.0, 10.0, 1.0, 0.1],
+            "raw_head_grad_norms": imbalance.raw_head_grad_norms,
+            "full_muon_head_update_norms": imbalance.full_muon_head_update_norms,
+            "per_head_muon_update_norms": imbalance.per_head_muon_update_norms,
+            "full_muon_max_over_min_ratio": imbalance.full_muon_max_over_min_ratio,
+            "per_head_muon_max_over_min_ratio": imbalance.per_head_muon_max_over_min_ratio,
+        },
+        "imbalanced_quadratic_benchmark": bench,
+    }
+
+
+def mopd_experiments() -> dict:
+    kl_comp = compare_forward_vs_reverse_kl_unimodal()
+    routing = mopd_multi_domain_distillation()
+    staleness_sweep = []
+    for drift in (0.01, 0.05, 0.10, 0.15):
+        rep = diagnose_policy_staleness(per_token_logprob_drift_std=drift, seed=0)
+        staleness_sweep.append({
+            "per_token_logprob_drift_std": drift,
+            "mean_abs_seq_log_ratio": rep.mean_abs_log_ratio,
+            "ratio_max": rep.ratio_max,
+            "ratio_std": rep.ratio_std,
+            "ess_fraction": rep.ess_fraction,
+            "symmetric_clip_fraction": rep.symmetric_clip_fraction,
+            "asymmetric_clip_fraction": rep.asymmetric_clip_fraction,
+        })
+    return {
+        "scope": "synthetic_distribution_and_importance_sampling_mechanisms_not_llm_benchmark",
+        "forward_vs_reverse_kl_bimodal": kl_comp,
+        "multi_domain_routing": routing,
+        "policy_staleness_sweep": staleness_sweep,
+    }
+
+
 def build_results() -> dict:
     return {
         "schema_version": SCHEMA_VERSION,
@@ -247,7 +370,7 @@ def build_results() -> dict:
             "timing_measured": False,
         },
         "seed": {"values": list(SEEDS), "generator": "numpy.random.default_rng",
-                 "scope": "KDA random experiments; MoE dispatch matrices independently use seed 0; other interventions are fixed"},
+                 "scope": "KDA random experiments; MoE/Muon/MOPD independently seeded; other interventions are fixed"},
         "runtime": {"python": platform.python_version(), "numpy": np.__version__,
                     "pytest": importlib.metadata.version("pytest") if importlib.util.find_spec("pytest") else "not installed"},
         "definitions": {
@@ -261,9 +384,19 @@ def build_results() -> dict:
             "moe_parameters": "routed experts ell->h->ell; full-width shared experts d->h->d; common intermediate h only; exclude all linear biases and routing-control bias state; include d<->latent, router and latent RMSNorm gain",
             "moe_payload": "logical activation dispatch+combine, every assignment assumed remote; excludes metadata/padding/topology/replication",
             "hybrid_payload": "recurrent states plus full global-layer K/V logical inference payload; excludes training activations, workspace and allocator overhead",
+            "gradient_parity": "analytic reverse-mode VJP compared against central finite differences (eps=1e-6) on chunked KDA and depth_attention",
+            "per_head_muon": "5-step quintic Newton-Schulz orthogonalization applied per attention head slice vs full projection matrix",
+            "mopd": "Forward vs Reverse KL mode behavior, routed multi-domain reverse-KL distillation, and sequence-level ESS under policy drift",
         },
-        "results": {"kda": kda_experiments(), "attnres": attnres_experiments(),
-                    "moe": moe_experiments(), "cost_ledger": cost_experiments()},
+        "results": {
+            "kda": kda_experiments(),
+            "attnres": attnres_experiments(),
+            "moe": moe_experiments(),
+            "cost_ledger": cost_experiments(),
+            "gradient_parity": gradient_parity_experiments(),
+            "muon": muon_experiments(),
+            "mopd": mopd_experiments(),
+        },
     }
 
 
@@ -329,11 +462,56 @@ def render_report(data: dict, command: str) -> str:
     for row in cost["illustrative_hybrid_attention"]["rows"]:
         mib = [row[key] / 2**20 for key in ("recurrent_state_bytes", "global_kv_bytes", "hybrid_state_plus_kv_bytes", "all_global_kv_bytes")]
         lines.append(f"| {row['sequence_length']} | {mib[0]:.3f} | {mib[1]:.3f} | {mib[2]:.3f} | {mib[3]:.3f} | {row['hybrid_over_all_global_ratio']:.6f} |")
-    lines += ["", "循环状态随序列长度保持固定，全局 K/V 随 T 增长，所以长序列时占比逐渐由全局层数决定。这组维度是教学示意，不是 K3 实测；账本不包含训练激活、临时工作区、分配器开销或 MLA 的压缩缓存实现。", "",
+    lines += ["", "循环状态随序列长度保持固定，全局 K/V 随 T 增长，所以长序列时占比逐渐由全局层数决定。这组维度是教学示意，不是 K3 实测；账本不包含训练激活、临时工作区、分配器开销或 MLA 的压缩缓存实现。", ""]
+
+    gp = r["gradient_parity"]
+    muon = r["muon"]
+    mopd = r["mopd"]
+    lines += [
+        "## 反向梯度等价性：KDA（分块 vs 解析 BPTT）与 AttnRes", "",
+        "仅验证前向输出一致不足以保证训练正确。下表用 float64 中心有限差分（`eps=1e-6`）直接核对分块 KDA（`chunk_size=4`）与解析反向传播 `kda_recurrent_backward`、以及 `depth_attention_backward`：", "",
+        "| 模块 / 输入张量 | 解析 VJP vs 中心有限差分最大绝对误差 |", "| :--- | ---: |",
+    ]
+    for name, err in gp["kda_chunkwise_vs_analytic_bptt_max_abs_error"].items():
+        lines.append(f"| KDA (`{name}`) | {err:.3e} |")
+    for name, err in gp["attnres_analytic_vs_fd_max_abs_error"].items():
+        lines.append(f"| AttnRes (`{name}`) | {err:.3e} |")
+
+    ns_info = muon["newton_schulz_5step"]
+    imb = muon["cross_head_imbalance"]
+    qbench = muon["imbalanced_quadratic_benchmark"]
+    lines += [
+        "", "## Per-Head Muon：Newton-Schulz 正交化与跨头梯度失衡", "",
+        f"5 步五次 Newton-Schulz 迭代作用在 8×16 随机矩阵上，奇异值收束到 `[{ns_info['min_singular_value']:.3f}, {ns_info['max_singular_value']:.3f}]`，与精确 SVD 极分解的余弦相似度为 `{ns_info['cosine_similarity_vs_svd_polar']:.6f}`。", "",
+        f"构造 4 个注意力头梯度尺度呈 `100 : 10 : 1 : 0.1` 的失衡投影矩阵：Full-Matrix Muon 因全局 Frobenius 归一化导致各头更新范数最大/最小比高达 **`{imb['full_muon_max_over_min_ratio']:.2f}×`**（小范数头被饿死），而 Per-Head Muon 按头独立正交化后该比值降至 **`{imb['per_head_muon_max_over_min_ratio']:.3f}×`**。", "",
+        "| 优化器（40 步多头失衡二次优化示意） | Mean MSE | Worst-Head MSE | Best-Head MSE |", "| :--- | ---: | ---: | ---: |",
+    ]
+    for opt_name in ("initial", "adamw", "full_muon", "per_head_muon"):
+        m = qbench[opt_name]
+        lines.append(f"| `{opt_name}` | {m['mean_mse']:.4f} | {m['worst_head_mse']:.4f} | {m['best_head_mse']:.4f} |")
+
+    kl_c = mopd["forward_vs_reverse_kl_bimodal"]
+    fk, rk = kl_c["forward_kl_student"], kl_c["reverse_kl_student"]
+    md = mopd["multi_domain_routing"]
+    lines += [
+        "", "## MOPD 与长轨迹策略陈旧度（Policy Staleness）", "",
+        f"在双峰教师分布（`x=-2, +2`，中间低密度禁区质量 `{kl_c['teacher_bridge_mass']['value']:.6f}`）上用单峰学生拟合：Forward KL（mode-covering）将 **`{fk['invalid_bridge_mass']:.4f}`** 的概率质量铺在无效过渡带（`mu={fk['mu']:.3f}, sigma={fk['sigma']:.3f}`）；而 Reverse KL（on-policy 蒸馏）锁定有效模态（`mu={rk['mu']:.3f}, sigma={rk['sigma']:.3f}`），无效过渡带质量仅 **`{rk['invalid_bridge_mass']:.6f}`**。", "",
+        f"多领域路由对照：仅用数学教师蒸馏时代码域 Reverse KL 恶化到 `{md['single_teacher_math_only']['code_reverse_kl']:.4f}`；按域路由的 MOPD 将数学/代码域 Reverse KL 同时压到 `{md['routed_mopd_math_plus_code']['math_reverse_kl']:.4f}` / `{md['routed_mopd_math_plus_code']['code_reverse_kl']:.4f}`。", "",
+        "| 逐 Token 漂移 σ | 序列平均 `|log ρ|` | 最大比率 `max ρ` | 有效样本比例 ESS | 对称 Clip (±0.2) 占比 | 非对称 Clip (-0.2/+0.28) 占比 |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in mopd["policy_staleness_sweep"]:
+        lines.append(
+            f"| {row['per_token_logprob_drift_std']:.2f} | {row['mean_abs_seq_log_ratio']:.3f} | {row['ratio_max']:.2f} | {row['ess_fraction']:.3f} | {row['symmetric_clip_fraction']:.3f} | {row['asymmetric_clip_fraction']:.3f} |"
+        )
+
+    lines += [
+        "", "上述 Muon 与 MOPD 实验均为受控低维机制验证，用来把公式落到可复现数值，不等同于大模型端到端训练速度或能力收益。", "",
         "## 继续追问", "",
         "- KDA：为什么 beta=0 仍可能遗忘？alpha 先衰减旧状态；为什么要同时比输出和最终状态？最终状态会成为下一块的输入。",
         "- AttnRes：为什么零 query 的 Full / Block 结果不同？块内先求和，跨来源再做归一化平均；如何落到真实网络？需要让混合结果进入后续子层。",
         "- MoE：为什么 bias 不进权重也能改变输出？专家集合变了；为什么同批均衡不能预测新批？分布与各专家排序边界都可能变化。",
+        "- Muon & MOPD：为什么 Per-Head Muon 在头尺度失衡时优势明显？因为正交化前的 Frobenius 归一化按头隔离；为什么异步长轨迹容易崩？逐 token 对数概率漂移沿序列线性累加导致序列级重要性比率方差指数放大。",
         "- 系统：为什么公式字节减少不能直接宣称加速？还需要测量计算、通信、调度及利用率，本报告没有测量 GPU 速度。", "",
         "数值、输入、配置和定义保存在同目录 `results.json`。机制代码与单元检查分别位于 `src/k3lab/mechanisms/` 和 `tests/`。", "",
     ]

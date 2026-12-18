@@ -45,9 +45,11 @@ pytest -q
 
 [已生成的中文报告](reports/mechanisms/REPORT.md) 与 [原始 JSON](reports/mechanisms/results.json) 保存输入、seed、配置和数值。你可以先预测，再修改一个条件，重新运行：
 
-- **KDA**：逐 token 递推与真正的块内下三角求解是否一致？改动未来输入会不会污染过去输出？beta=0、beta=1 和逐通道遗忘分别发生什么？
-- **AttnRes**：零 pseudo-query 为什么得到来源平均？来源做 key RMSNorm 后，value 的大小还会不会影响混合结果？Full 和 Block 的来源集合怎样不同？
+- **KDA**：逐 token 递推与真正的块内下三角求解是否一致（含前向与解析 BPTT 反向梯度等价性）？改动未来输入会不会污染过去输出？beta=0、beta=1 和逐通道遗忘分别发生什么？
+- **AttnRes**：零 pseudo-query 为什么得到来源平均？来源做 key RMSNorm 后，value 的大小还会不会影响混合结果？解析 VJP 梯度如何沿直接 value 路径与 key-RMSNorm 路径分流？Full 和 Block 的来源集合怎样不同？
 - **MoE**：偏置为什么只进入专家选择？同批校准变均衡以后，换一批 token 会怎样？expert-major 分发能否与逐 token 标量参考对上？
+- **Per-Head Muon**：5 步五次 Newton-Schulz 正交化如何逼近 SVD 极分解？当注意力头梯度尺度失衡 `100:10:1:0.1` 时，为什么 Full-Matrix Muon 会饿死小范数头（更新范数比 `~19×`），而 Per-Head Muon 能把它压回 `~1.005×`？
+- **MOPD 与策略陈旧度**：双峰教师下 Forward KL 与 Reverse KL 的 mode-covering / mode-seeking 差异有多大？按域路由 MOPD 如何避免单教师灾难性遗忘？长轨迹逐 token 漂移如何导致序列级 ESS 坍缩？
 - **系统账本**：稀疏激活、参数驻留和逻辑通信各花多少？循环状态固定以后，混合模型中的全局注意力缓存如何随序列长度增长？
 
 这条路线验证小维度机制与数值行为。报告中的参数、缓存和 payload 公式各自注明假设，GPU 核函数速度与大模型训练收益另用实际工作负载测量。

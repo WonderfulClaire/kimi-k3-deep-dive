@@ -19,12 +19,15 @@
   "definitions": {
     "attnres": "key-only RMSNorm, depth-axis softmax, raw values; fixed supplied f_i outputs, not end-to-end training",
     "causal_prefix": "token indices 0..18; all q/k/v/alpha/beta inputs at indices >=19 are changed",
+    "gradient_parity": "analytic reverse-mode VJP compared against central finite differences (eps=1e-6) on chunked KDA and depth_attention",
     "hybrid_payload": "recurrent states plus full global-layer K/V logical inference payload; excludes training activations, workspace and allocator overhead",
     "kda_state": "[key_dim,value_dim]; decay rows by alpha, predict with normalized key, delta-write with beta, then read",
     "madds": "one scalar multiplication-plus-addition pair counts as one MAdd; nonlinear and scheduling work excluded",
     "max_abs_error": "max(abs(actual-reference)); float64 arithmetic; each output/state is compared separately",
     "moe_parameters": "routed experts ell->h->ell; full-width shared experts d->h->d; common intermediate h only; exclude all linear biases and routing-control bias state; include d<->latent, router and latent RMSNorm gain",
     "moe_payload": "logical activation dispatch+combine, every assignment assumed remote; excludes metadata/padding/topology/replication",
+    "mopd": "Forward vs Reverse KL mode behavior, routed multi-domain reverse-KL distillation, and sequence-level ESS under policy drift",
+    "per_head_muon": "5-step quintic Newton-Schulz orthogonalization applied per attention head slice vs full projection matrix",
     "qb": "exact per-expert order-statistic calibration, not distributed histogram; same-batch replay is a diagnostic, next-batch balance not guaranteed",
     "routing": "Top-k on raw sigmoid score+bias; mixture weights normalize selected raw scores without bias"
   },
@@ -205,6 +208,21 @@
         "public_source": "https://arxiv.org/html/2607.24653v1#S3.T1",
         "scope": "simplified_single_layer_parameter_and_logical_payload_formula_not_full_model_or_measurement"
       }
+    },
+    "gradient_parity": {
+      "attnres_analytic_vs_fd_max_abs_error": {
+        "pseudo_query": 1.6772039312940024e-10,
+        "sources": 1.469929594710706e-10
+      },
+      "kda_chunkwise_vs_analytic_bptt_max_abs_error": {
+        "alpha": 5.978672001916152e-10,
+        "beta": 5.782148093658179e-10,
+        "initial_state": 4.805096043281054e-10,
+        "k": 6.461624568743218e-10,
+        "q": 2.1716484166489636e-10,
+        "v": 8.189869338259825e-10
+      },
+      "scope": "analytic_vjp_vs_central_finite_difference_float64"
     },
     "kda": {
       "interventions": {
@@ -853,17 +871,149 @@
       "sign_step_size": 0.2,
       "target_load": 2,
       "top_k": 1
+    },
+    "mopd": {
+      "forward_vs_reverse_kl_bimodal": {
+        "forward_kl_student": {
+          "forward_kl": 0.9896134354331398,
+          "invalid_bridge_mass": 0.19772407968382263,
+          "mu": 0.14326790807760578,
+          "reverse_kl": 3.613626122573058,
+          "sigma": 2.8312438540286835
+        },
+        "reverse_kl_student": {
+          "forward_kl": 31.9575770743501,
+          "invalid_bridge_mass": 1.6141529312598994e-05,
+          "mu": 1.9999999737418472,
+          "reverse_kl": 0.6931479636520489,
+          "sigma": 0.3500125514066155
+        },
+        "teacher_bridge_mass": {
+          "value": 3.661699767641677e-05
+        }
+      },
+      "multi_domain_routing": {
+        "routed_mopd_math_plus_code": {
+          "code_reverse_kl": 0.00043221932874527294,
+          "math_reverse_kl": 0.0004458387380296509
+        },
+        "single_teacher_math_only": {
+          "code_reverse_kl": 2.7554297909413146,
+          "math_reverse_kl": 0.0004458387380296509
+        }
+      },
+      "policy_staleness_sweep": [
+        {
+          "asymmetric_clip_fraction": 0.0,
+          "ess_fraction": 0.996223332744672,
+          "mean_abs_seq_log_ratio": 0.04877355960038286,
+          "per_token_logprob_drift_std": 0.01,
+          "ratio_max": 1.1931859012788966,
+          "ratio_std": 0.061624129090295535,
+          "symmetric_clip_fraction": 0.0
+        },
+        {
+          "asymmetric_clip_fraction": 0.48046875,
+          "ess_fraction": 0.9062339181238747,
+          "mean_abs_seq_log_ratio": 0.24711802105819347,
+          "per_token_logprob_drift_std": 0.05,
+          "ratio_max": 2.342303363244632,
+          "ratio_std": 0.3250797734824037,
+          "symmetric_clip_fraction": 0.515625
+        },
+        {
+          "asymmetric_clip_fraction": 0.72265625,
+          "ess_fraction": 0.6675874117601641,
+          "mean_abs_seq_log_ratio": 0.5102967999544434,
+          "per_token_logprob_drift_std": 0.1,
+          "ratio_max": 5.064571718041878,
+          "ratio_std": 0.7341338189871333,
+          "symmetric_clip_fraction": 0.76953125
+        },
+        {
+          "asymmetric_clip_fraction": 0.83203125,
+          "ess_fraction": 0.41106218638544095,
+          "mean_abs_seq_log_ratio": 0.8005645419821799,
+          "per_token_logprob_drift_std": 0.15,
+          "ratio_max": 10.108780124496965,
+          "ratio_std": 1.3102997924653697,
+          "symmetric_clip_fraction": 0.86328125
+        }
+      ],
+      "scope": "synthetic_distribution_and_importance_sampling_mechanisms_not_llm_benchmark"
+    },
+    "muon": {
+      "cross_head_imbalance": {
+        "full_muon_head_update_norms": [
+          2.8380645642935756,
+          2.5396368529620186,
+          1.2482780265512088,
+          0.14897727943166403
+        ],
+        "full_muon_max_over_min_ratio": 19.050318109718184,
+        "head_scales": [
+          100.0,
+          10.0,
+          1.0,
+          0.1
+        ],
+        "per_head_muon_max_over_min_ratio": 1.0045974616184015,
+        "per_head_muon_update_norms": [
+          2.007548740888263,
+          2.0043503951911417,
+          2.013565319202861,
+          2.009616476294541
+        ],
+        "raw_head_grad_norms": [
+          1078.3940328088975,
+          120.7470721194529,
+          11.206321309090454,
+          1.1600563983410324
+        ]
+      },
+      "imbalanced_quadratic_benchmark": {
+        "adamw": {
+          "best_head_mse": 0.005471166982120567,
+          "mean_mse": 0.007422156933022115,
+          "worst_head_mse": 0.012413721058187692
+        },
+        "full_muon": {
+          "best_head_mse": 0.08342605845861659,
+          "mean_mse": 0.5249182149867155,
+          "worst_head_mse": 1.1483599699918603
+        },
+        "initial": {
+          "best_head_mse": 0.8842610649920003,
+          "mean_mse": 1.0490433295135704,
+          "worst_head_mse": 1.416849503580338
+        },
+        "per_head_muon": {
+          "best_head_mse": 0.19204310193458488,
+          "mean_mse": 0.287496187615386,
+          "worst_head_mse": 0.48852383476402017
+        }
+      },
+      "newton_schulz_5step": {
+        "cosine_similarity_vs_svd_polar": 0.9844902501370731,
+        "max_singular_value": 1.0868162150497434,
+        "min_singular_value": 0.6911649173034993,
+        "shape": [
+          8,
+          16
+        ]
+      },
+      "scope": "synthetic_matrix_orthogonalization_and_multihead_quadratic_not_llm_pretraining"
     }
   },
   "runtime": {
-    "numpy": "2.5.4",
-    "pytest": "9.1.1",
-    "python": "3.12.13"
+    "numpy": "2.5.5",
+    "pytest": "9.2.0",
+    "python": "3.12.16"
   },
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "seed": {
     "generator": "numpy.random.default_rng",
-    "scope": "KDA random experiments; MoE dispatch matrices independently use seed 0; other interventions are fixed",
+    "scope": "KDA random experiments; MoE/Muon/MOPD independently seeded; other interventions are fixed",
     "values": [
       0,
       1,

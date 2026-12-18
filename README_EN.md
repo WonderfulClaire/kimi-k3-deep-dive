@@ -47,9 +47,11 @@ pytest -q
 
 The checked-in [mechanism report](reports/mechanisms/REPORT.md) and [raw JSON](reports/mechanisms/results.json) preserve inputs, seeds, configs, and exact outputs. Predict an outcome first, perturb one condition, and re-run:
 
-- **KDA**: Does token-by-token recurrence match the chunked lower-triangular solve? Does perturbing future inputs leak into past outputs? What happens under `beta=0`, `beta=1`, and per-channel decay `alpha`?
-- **AttnRes**: Why does a zero pseudo-query yield uniform averaging? After key RMSNorm, does value magnitude still affect mixing? How do Full and Block source sets diverge?
+- **KDA**: Does token-by-token recurrence match the chunked lower-triangular solve in **both forward outputs and analytic BPTT backward gradients**? Does perturbing future inputs leak into past outputs? What happens under `beta=0`, `beta=1`, and per-channel decay `alpha`?
+- **AttnRes**: Why does a zero pseudo-query yield uniform averaging? How does `depth_attention_backward` split gradients across raw values vs. RMSNorm keys? How do Full and Block source sets diverge?
 - **MoE**: Why does balancing bias enter expert selection only (not combine weights)? After balancing one batch, what happens on a shifted next batch? Does expert-major dispatch/combine match scalar per-token reference?
+- **Per-Head Muon (`src/k3lab/mechanisms/muon.py`)**: How closely does 5-step quintic Newton-Schulz approximate the SVD polar factor? Under `100:10:1:0.1` cross-head gradient imbalance, why does full-matrix Muon starve small heads (`~19x` update norm ratio) while Per-Head Muon restores `~1.005x` balance?
+- **MOPD & Policy Staleness (`src/k3lab/mechanisms/mopd.py`)**: On a bimodal target, how much invalid bridge mass does Forward KL hallucinate vs. Reverse KL (`~0.198` vs. `~1.6e-5`)? How does routed MOPD avoid single-teacher forgetting, and how does per-token policy drift collapse sequence-level ESS?
 - **Systems cost ledger**: How do active parameters, resident weights, and logical communication payload separate? With fixed recurrent state, how does hybrid global-attention KV cache grow with sequence length?
 
 Scope boundary: this track verifies small-dimension mechanisms and numerical equivalence. Parameter, cache, and payload formulas state their assumptions explicitly; GPU kernel speed and large-scale training gains require measurement on actual workloads.

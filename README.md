@@ -1,6 +1,9 @@
 <h1 align="center">Kimi K3 · Deep Dive &amp; Lab</h1>
 <p align="center"><strong>从基模的计算机制，到可运行的后训练实验。</strong></p>
 <p align="center">
+  <strong>简体中文</strong> · <a href="README_EN.md">English</a>
+</p>
+<p align="center">
   <a href="docs/foundation-models/README.md">学习路线</a> ·
   <a href="docs/architecture.md">架构拆解</a> ·
   <a href="reports/mechanisms/REPORT.md">实验结果</a> ·
